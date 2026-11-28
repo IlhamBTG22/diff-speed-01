@@ -89,7 +89,7 @@ function gapSubseq(A, a0, a1, B, b0, b1) {
   const n = a1 - a0;
   const m = b1 - b0;
   if (n <= 0 || m <= 0) return 0;
-  if (n * m <= 65536) {
+  if (n * m <= 8192) {
     let prev = new Int32Array(m + 1);
     let cur = new Int32Array(m + 1);
     for (let i = 1; i <= n; i++) {
@@ -208,6 +208,11 @@ function upperBound(A, B, distinct) {
  */
 const UNREACHED = 0x3fffffff;
 
+// Snapshot buffer reused across runs: every slot the search or the backtrack reads was written
+// earlier in the same run, so stale values left by a previous case are never observed, and the
+// multi-megabyte history is allocated once instead of per case.
+let histScratch = new Int32Array(1 << 16);
+
 function searchRuns(A, B, dUb) {
   const N = A.length;
   const M = B.length;
@@ -218,11 +223,20 @@ function searchRuns(A, B, dUb) {
   // History of depth snapshots: depth d occupies d+1 slots starting at d*(d+1)/2. Sized for dUb
   // when that is sane, else grown on demand.
   const fullSize = ((dUb + 1) * (dUb + 2)) / 2;
-  let hist = new Int32Array(fullSize <= 1 << 26 ? fullSize : 1 << 16);
+  let hist = histScratch;
+  if (fullSize <= 1 << 26 && fullSize > hist.length) hist = histScratch = new Int32Array(fullSize);
+  // Sentinel-padded copies so a snake needs no bounds checks: the pad ids differ from every real
+  // id (>= -2) and from each other, so a snake always stops at a text's end.
+  const Ap = new Int32Array(N + 1);
+  Ap.set(A);
+  Ap[N] = -3;
+  const Bp = new Int32Array(M + 1);
+  Bp.set(B);
+  Bp[M] = -4;
 
   // Depth 0: the snake from the very first lines.
   let x = 0;
-  while (x < N && x < M && A[x] === B[x]) x++;
+  while (Ap[x] === Bp[x]) x++;
   hist[0] = x;
   let depth = -1;
   if (x === N && x === M) {
@@ -239,29 +253,30 @@ function searchRuns(A, B, dUb) {
         while (cap < curOff + jHi + 1) cap *= 2;
         const grown = new Int32Array(cap);
         grown.set(hist);
-        hist = grown;
+        hist = histScratch = grown;
       }
+      // The j whose diagonal is the target diagonal, when parity allows one this depth.
+      const jT = (targetK + d) % 2 === 0 ? (targetK + d) / 2 : -1;
       // pPrev carries the previous depth's j-1 point across iterations (the next deletion source).
       let pPrev = jLo > 0 ? hist[prevOff + jLo - 1] : UNREACHED;
-      for (let j = jLo, k = -d + 2 * jLo; j <= jHi; j++, k += 2) {
+      // Insertion from prev[j] is valid while pCur - (k + 1) < M, i.e. pCur < limK; limK grows by
+      // 2 as k does, so the test needs no per-cell subtraction.
+      let limK = M - d + 2 * jLo + 1;
+      for (let j = jLo, k = -d + 2 * jLo; j <= jHi; j++, k += 2, limK += 2) {
         const pCur = j < d ? hist[prevOff + j] : UNREACHED;
         // Deletion candidate: from prev[j-1] (diagonal k-1), landing one old line further.
         const delX = pPrev < N ? pPrev + 1 : -1;
         // Insertion candidate: from prev[j] (diagonal k+1), landing at the same old line.
-        const insX = pCur - (k + 1) < M ? pCur : -1;
+        const insX = pCur < limK ? pCur : -1;
         pPrev = pCur;
         if (delX < 0 && insX < 0) {
           hist[curOff + j] = UNREACHED; // no path reaches this diagonal
           continue;
         }
         let cx = delX >= insX ? delX : insX;
-        let cy = cx - k;
-        while (cx < N && cy < M && A[cx] === B[cy]) {
-          cx++;
-          cy++;
-        }
+        while (Ap[cx] === Bp[cx - k]) cx++;
         hist[curOff + j] = cx;
-        if (k === targetK && cx === N) {
+        if (j === jT && cx === N) {
           depth = d;
           break outer;
         }
