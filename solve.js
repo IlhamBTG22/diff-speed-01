@@ -80,6 +80,11 @@ function internLines(a, b) {
   return { aIds, bIds, distinct: next };
 }
 
+// DP rows for gapSubseq, reused across calls: prev is refilled with zeros each call, and cur[0]
+// (the only slot read before it is written) is reset explicitly, so stale values are never read.
+let dpPrev = new Int32Array(256);
+let dpCur = new Int32Array(256);
+
 /**
  * Length of a common subsequence of A[a0..a1) and B[b0..b1): exact LCS by DP while the gap is small,
  * else a greedy next-occurrence matching. Either way a genuine common subsequence, which is all the
@@ -90,8 +95,13 @@ function gapSubseq(A, a0, a1, B, b0, b1) {
   const m = b1 - b0;
   if (n <= 0 || m <= 0) return 0;
   if (n * m <= 8192) {
-    let prev = new Int32Array(m + 1);
-    let cur = new Int32Array(m + 1);
+    if (dpPrev.length < m + 1) {
+      dpPrev = new Int32Array((m + 1) * 2);
+      dpCur = new Int32Array((m + 1) * 2);
+    }
+    let prev = dpPrev.fill(0, 0, m + 1);
+    let cur = dpCur;
+    cur[0] = 0;
     for (let i = 1; i <= n; i++) {
       const av = A[a0 + i - 1];
       for (let j = 1; j <= m; j++) {
@@ -143,56 +153,60 @@ function upperBound(A, B, distinct) {
   const cntA = new Int32Array(size);
   const cntB = new Int32Array(size);
   for (let i = 0; i < N; i++) cntA[A[i] + 2]++;
-  for (let j = 0; j < M; j++) cntB[B[j] + 2]++;
-  const posB = new Int32Array(size).fill(-1);
+  // One pass over B counts it and records each id's last position; posB is only read for ids
+  // counted once, where last and only position coincide.
+  const posB = new Int32Array(size);
   for (let j = 0; j < M; j++) {
     const id = B[j] + 2;
-    if (cntB[id] === 1) posB[id] = j;
+    cntB[id]++;
+    posB[id] = j;
   }
-  const seqB = [];
-  const seqA = [];
+  const seqB = new Int32Array(N);
+  const seqA = new Int32Array(N);
+  let seqLen = 0;
   for (let i = 0; i < N; i++) {
     const id = A[i] + 2;
     if (cntA[id] === 1 && cntB[id] === 1) {
-      seqB.push(posB[id]);
-      seqA.push(i);
+      seqB[seqLen] = posB[id];
+      seqA[seqLen] = i;
+      seqLen++;
     }
   }
-  const tails = [];
-  const tailIdx = [];
-  const parent = new Int32Array(seqB.length).fill(-1);
-  for (let i = 0; i < seqB.length; i++) {
+  const tails = new Int32Array(seqLen);
+  const tailIdx = new Int32Array(seqLen);
+  let tailsLen = 0;
+  const parent = new Int32Array(seqLen).fill(-1);
+  for (let i = 0; i < seqLen; i++) {
     const x = seqB[i];
     let lo = 0;
-    let hi = tails.length;
+    let hi = tailsLen;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (tails[mid] < x) lo = mid + 1;
       else hi = mid;
     }
-    if (lo === tails.length) {
-      tails.push(x);
-      tailIdx.push(i);
-    } else {
-      tails[lo] = x;
-      tailIdx[lo] = i;
-    }
+    tails[lo] = x;
+    tailIdx[lo] = i;
+    if (lo === tailsLen) tailsLen++;
     parent[i] = lo > 0 ? tailIdx[lo - 1] : -1;
   }
   let len = 0;
   let pa = -1;
   let pb = -1;
-  if (tailIdx.length > 0) {
+  if (tailsLen > 0) {
     const anchors = [];
-    for (let i = tailIdx[tailIdx.length - 1]; i !== -1; i = parent[i]) anchors.push(i);
+    for (let i = tailIdx[tailsLen - 1]; i !== -1; i = parent[i]) anchors.push(i);
     for (let t = anchors.length - 1; t >= 0; t--) {
       const ai = anchors[t];
-      len += gapSubseq(A, pa + 1, seqA[ai], B, pb + 1, seqB[ai]) + 1;
-      pa = seqA[ai];
-      pb = seqB[ai];
+      const ga = seqA[ai];
+      const gb = seqB[ai];
+      if (ga > pa + 1 && gb > pb + 1) len += gapSubseq(A, pa + 1, ga, B, pb + 1, gb);
+      len += 1;
+      pa = ga;
+      pb = gb;
     }
   }
-  len += gapSubseq(A, pa + 1, N, B, pb + 1, M);
+  if (N > pa + 1 && M > pb + 1) len += gapSubseq(A, pa + 1, N, B, pb + 1, M);
   return N + M - 2 * len;
 }
 
