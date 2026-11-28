@@ -213,19 +213,33 @@ function upperBound(A, B, distinct) {
 /**
  * The edit script between A and B (whole arrays) as runs [{ kind, count }], by the reference's Myers
  * search: depth d = number of edits, diagonal k = x - y (x old lines and y new lines consumed).
- * Depth d's furthest points live in one growing history at offset d*(d+1)/2, indexed by j with
- * k = -d + 2j; the deletion into (d, j) comes from depth d-1's j-1 and the insertion from its j, so
- * the winning path can be retraced with the same choices. Only diagonals with
- * d + |targetK - k| <= dUb are computed (in j terms: d + c1 <= j <= c2); the rest cannot lie on a
- * shortest path. A diagonal no path reaches holds UNREACHED, a value so large that both move checks
- * reject it without a separate test. Returns null when the corner is not reached within dUb.
+ * Depth d's furthest points are snapshotted into one growing history holding only the band cells,
+ * depth d's row at bandOff[d] indexed by j - jLo(d) with k = -d + 2j; the deletion into (d, j)
+ * comes from depth d-1's j-1 and the insertion from its j, so the winning path can be retraced
+ * with the same choices. Only diagonals with d + |targetK - k| <= dUb are computed (in j terms:
+ * d + c1 <= j <= c2); the rest cannot lie on a shortest path. A diagonal no path reaches holds
+ * UNREACHED, a value so large that both move checks reject it without a separate test. Returns
+ * null when the corner is not reached within dUb.
  */
 const UNREACHED = 0x3fffffff;
 
-// Snapshot buffer reused across runs: every slot the search or the backtrack reads was written
+// Snapshot buffers reused across runs: every slot the search or the backtrack reads was written
 // earlier in the same run, so stale values left by a previous case are never observed, and the
-// multi-megabyte history is allocated once instead of per case.
+// multi-megabyte history is allocated once instead of per case. When N + M <= 65534 every stored
+// point fits a Uint16 and UNREACHED truncates to 0xFFFF, which both move checks still reject
+// (65535 < N is false, and 65535 - (k + 1) < M is false for every k <= N), so the history is kept
+// in 16 bits; larger inputs use 32 bits.
 let histScratch = new Int32Array(1 << 16);
+let histScratch16 = new Uint16Array(1 << 16);
+
+// The search's two rolling rows, reused across runs: depth d writes only its band [jLo, jHi],
+// and depth d + 1 reads only that band (plus slot jLo - 1 when jLo > 0, which the band's own
+// lower edge guarantees was written), so stale values outside the band are never observed.
+let rowScratchA = new Int32Array(1024);
+let rowScratchB = new Int32Array(1024);
+
+// Band row offsets for the compact history, reused across runs (rewritten each call).
+let bandOffScratch = new Int32Array(1024);
 
 function searchRuns(A, B, dUb) {
   const N = A.length;
@@ -234,11 +248,30 @@ function searchRuns(A, B, dUb) {
   const c1 = Math.ceil((targetK - dUb) / 2);
   const c2 = Math.floor((targetK + dUb) / 2);
   const maxDepth = N + M;
-  // History of depth snapshots: depth d occupies d+1 slots starting at d*(d+1)/2. Sized for dUb
-  // when that is sane, else grown on demand.
-  const fullSize = ((dUb + 1) * (dUb + 2)) / 2;
-  let hist = histScratch;
-  if (fullSize <= 1 << 26 && fullSize > hist.length) hist = histScratch = new Int32Array(fullSize);
+  // History of depth snapshots, band cells only: depth d's row starts at bandOff[d] and holds
+  // jHi - jLo + 1 points. Sized for dUb when that is sane, else grown on demand.
+  if (bandOffScratch.length < dUb + 2) bandOffScratch = new Int32Array(dUb + 2);
+  const bandOff = bandOffScratch;
+  bandOff[0] = 0;
+  for (let d = 0; d <= dUb; d++) {
+    const lo = Math.max(0, d + c1);
+    const hi = Math.min(d, c2);
+    bandOff[d + 1] = bandOff[d] + Math.max(0, hi - lo + 1);
+  }
+  const histSize = bandOff[dUb + 1];
+  const use16 = N + M <= 65534;
+  let hist = use16 ? histScratch16 : histScratch;
+  if (histSize <= 1 << 26 && histSize > hist.length) {
+    hist = new (use16 ? Uint16Array : Int32Array)(histSize);
+    if (use16) histScratch16 = hist;
+    else histScratch = hist;
+  }
+  if (rowScratchA.length < dUb + 2) {
+    rowScratchA = new Int32Array(dUb + 2);
+    rowScratchB = new Int32Array(dUb + 2);
+  }
+  let prev = rowScratchA;
+  let cur = rowScratchB;
   // Sentinel-padded copies so a snake needs no bounds checks: the pad ids differ from every real
   // id (>= -2) and from each other, so a snake always stops at a text's end.
   const Ap = new Int32Array(N + 1);
@@ -251,50 +284,56 @@ function searchRuns(A, B, dUb) {
   // Depth 0: the snake from the very first lines.
   let x = 0;
   while (Ap[x] === Bp[x]) x++;
+  prev[0] = x;
   hist[0] = x;
   let depth = -1;
   if (x === N && x === M) {
     depth = 0;
   } else {
     outer: for (let d = 1; d <= maxDepth; d++) {
-      const prevOff = ((d - 1) * d) / 2;
-      const curOff = (d * (d + 1)) / 2;
       const jLo = Math.max(0, d + c1);
       const jHi = Math.min(d, c2);
       if (jLo > jHi) break; // band exhausted: dUb was below the true edit count
-      if (curOff + jHi + 1 > hist.length) {
+      if (bandOff[d] + (jHi - jLo + 1) > hist.length) {
         let cap = hist.length * 2;
-        while (cap < curOff + jHi + 1) cap *= 2;
-        const grown = new Int32Array(cap);
+        while (cap < bandOff[d] + (jHi - jLo + 1)) cap *= 2;
+        const grown = new (use16 ? Uint16Array : Int32Array)(cap);
         grown.set(hist);
-        hist = histScratch = grown;
+        hist = grown;
+        if (use16) histScratch16 = hist;
+        else histScratch = hist;
       }
       // The j whose diagonal is the target diagonal, when parity allows one this depth.
       const jT = (targetK + d) % 2 === 0 ? (targetK + d) / 2 : -1;
       // pPrev carries the previous depth's j-1 point across iterations (the next deletion source).
-      let pPrev = jLo > 0 ? hist[prevOff + jLo - 1] : UNREACHED;
+      let pPrev = jLo > 0 ? prev[jLo - 1] : UNREACHED;
       // Insertion from prev[j] is valid while pCur - (k + 1) < M, i.e. pCur < limK; limK grows by
       // 2 as k does, so the test needs no per-cell subtraction.
       let limK = M - d + 2 * jLo + 1;
       for (let j = jLo, k = -d + 2 * jLo; j <= jHi; j++, k += 2, limK += 2) {
-        const pCur = j < d ? hist[prevOff + j] : UNREACHED;
+        const pCur = j < d ? prev[j] : UNREACHED;
         // Deletion candidate: from prev[j-1] (diagonal k-1), landing one old line further.
         const delX = pPrev < N ? pPrev + 1 : -1;
         // Insertion candidate: from prev[j] (diagonal k+1), landing at the same old line.
         const insX = pCur < limK ? pCur : -1;
         pPrev = pCur;
         if (delX < 0 && insX < 0) {
-          hist[curOff + j] = UNREACHED; // no path reaches this diagonal
+          cur[j] = UNREACHED; // no path reaches this diagonal
           continue;
         }
         let cx = delX >= insX ? delX : insX;
         while (Ap[cx] === Bp[cx - k]) cx++;
-        hist[curOff + j] = cx;
+        cur[j] = cx;
         if (j === jT && cx === N) {
           depth = d;
           break outer;
         }
       }
+      // Snapshot the finished row for the backtrack (which never reads the winning depth's row).
+      hist.set(cur.subarray(jLo, jHi + 1), bandOff[d]);
+      const tmp = prev;
+      prev = cur;
+      cur = tmp;
     }
   }
   if (depth < 0) return null;
@@ -317,7 +356,8 @@ function searchRuns(A, B, dUb) {
   let j = (k + d) / 2;
   x = N;
   while (d > 0) {
-    const prevOff = ((d - 1) * d) / 2;
+    // Virtual row offset: hist[prevOff + j'] is depth d-1's point at diagonal index j'.
+    const prevOff = bandOff[d - 1] - Math.max(0, d - 1 + c1);
     let delX = -1;
     if (j > 0) {
       const px = hist[prevOff + j - 1];
