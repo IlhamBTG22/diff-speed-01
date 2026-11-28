@@ -19,6 +19,15 @@
 // in typed arrays instead of linked path objects, snapshotting each depth so the winning path can be
 // walked back at the end. The choice on every diagonal is the reference's own: furthest into the old
 // text, deletion on a tie, moves past a text's end not candidates at all.
+//
+// The search also skips diagonals that cannot lie on any shortest path. A cheap common subsequence
+// (patience-style: lines unique in both texts chained by longest increasing subsequence, gaps filled
+// by exact LCS on small gaps) gives an upper bound D_ub on the edit count D. A cell at depth d on
+// diagonal k needs at least |targetK - k| further edits to reach the far corner, so cells with
+// d + |targetK - k| > D_ub are never on a shortest path, and every kept cell's two predecessors are
+// kept too; the furthest points on kept diagonals are therefore exactly the reference's, and so is
+// the script. Should the bound ever fail to reach the corner (it cannot when the subsequence is
+// genuine), the search reruns unbanded.
 
 // Run kinds inside the edit script.
 const KEEP = 0;
@@ -44,7 +53,8 @@ function splitText(text) {
  * Intern both texts' lines to integer ids in one shared table, so equal lines share an id and the
  * search can compare ints. A bare last line (no newline) is a different line from the same content
  * with one, so bare lines take negative ids: the old text's is -1, the new text's is -1 when its
- * content matches the old one's and -2 otherwise (a text has at most one bare line).
+ * content matches the old one's and -2 otherwise (a text has at most one bare line). Also returns how
+ * many distinct regular ids were handed out.
  */
 function internLines(a, b) {
   const table = new Map();
@@ -67,69 +77,181 @@ function internLines(a, b) {
   const aIds = fill(a, -1);
   const bBareId = a.bare && b.bare && a.parts[a.count - 1] === b.parts[b.count - 1] ? -1 : -2;
   const bIds = fill(b, bBareId);
-  return { aIds, bIds };
+  return { aIds, bIds, distinct: next };
 }
 
 /**
- * The edit script between aIds[a0..a1) and bIds[b0..b1) as runs [{ kind, count }], by the reference's
- * Myers search: depth d = number of edits, diagonal k = x - y (x old lines and y new lines consumed).
- * Depth d's furthest points live in a compact array indexed by j with k = -d + 2j; the deletion into
- * (d, j) comes from depth d-1's j-1 and the insertion from its j. Each depth's array is snapshotted
- * into one growing history so the winning path can be retraced with the same choices.
+ * Length of a common subsequence of A[a0..a1) and B[b0..b1): exact LCS by DP while the gap is small,
+ * else a greedy next-occurrence matching. Either way a genuine common subsequence, which is all the
+ * edit-count bound needs.
  */
-function editRuns(aIds, a0, a1, bIds, b0, b1) {
-  const N = a1 - a0;
-  const M = b1 - b0;
-  if (N === 0) return M === 0 ? [] : [{ kind: INS, count: M }];
-  if (M === 0) return [{ kind: DEL, count: N }];
-
-  const maxDepth = N + M;
-  let prev = new Int32Array(maxDepth + 1);
-  let cur = new Int32Array(maxDepth + 1);
-  // History of depth snapshots: depth d occupies d+1 slots starting at d*(d+1)/2.
-  let hist = new Int32Array(1 << 16);
-  const snapshot = (d, arr) => {
-    const off = (d * (d + 1)) / 2;
-    const need = off + d + 1;
-    if (need > hist.length) {
-      let cap = hist.length * 2;
-      while (cap < need) cap *= 2;
-      const grown = new Int32Array(cap);
-      grown.set(hist);
-      hist = grown;
-    }
-    hist.set(arr.subarray(0, d + 1), off);
-  };
-
-  // Depth 0: the snake from the very first lines.
-  let x = 0;
-  let y = 0;
-  while (x < N && y < M && aIds[a0 + x] === bIds[b0 + y]) {
-    x++;
-    y++;
-  }
-  cur[0] = x;
-  snapshot(0, cur);
-  let depth = 0;
-  if (x !== N || y !== M) {
-    const A = aIds.subarray(a0, a1);
-    const B = bIds.subarray(b0, b1);
-    const targetK = N - M;
-    outer: for (let d = 1; d <= maxDepth; d++) {
+function gapSubseq(A, a0, a1, B, b0, b1) {
+  const n = a1 - a0;
+  const m = b1 - b0;
+  if (n <= 0 || m <= 0) return 0;
+  if (n * m <= 65536) {
+    let prev = new Int32Array(m + 1);
+    let cur = new Int32Array(m + 1);
+    for (let i = 1; i <= n; i++) {
+      const av = A[a0 + i - 1];
+      for (let j = 1; j <= m; j++) {
+        cur[j] = av === B[b0 + j - 1] ? prev[j - 1] + 1 : prev[j] >= cur[j - 1] ? prev[j] : cur[j - 1];
+      }
       const tmp = prev;
       prev = cur;
       cur = tmp;
-      // pPrev carries prev[j-1] across iterations (it is the previous iteration's insertion source).
-      let pPrev = -1;
-      for (let j = 0, k = -d; j <= d; j++, k += 2) {
-        const pCur = j < d ? prev[j] : -1;
+    }
+    return prev[m];
+  }
+  const pos = new Map();
+  for (let j = b0; j < b1; j++) {
+    const id = B[j];
+    let arr = pos.get(id);
+    if (arr === undefined) pos.set(id, (arr = []));
+    arr.push(j);
+  }
+  let last = b0 - 1;
+  let len = 0;
+  for (let i = a0; i < a1; i++) {
+    const arr = pos.get(A[i]);
+    if (arr === undefined) continue;
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (arr[mid] <= last) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < arr.length) {
+      len++;
+      last = arr[lo];
+    }
+  }
+  return len;
+}
+
+/**
+ * An upper bound on the edit count between A and B (whole arrays): N + M - 2L for a common
+ * subsequence of length L built patience-style — lines occurring once in each text, chained by a
+ * longest increasing subsequence of their B positions, with each gap between anchors filled by
+ * gapSubseq. Ids run from -2 up, so counting arrays are indexed by id + 2.
+ */
+function upperBound(A, B, distinct) {
+  const N = A.length;
+  const M = B.length;
+  const size = distinct + 2;
+  const cntA = new Int32Array(size);
+  const cntB = new Int32Array(size);
+  for (let i = 0; i < N; i++) cntA[A[i] + 2]++;
+  for (let j = 0; j < M; j++) cntB[B[j] + 2]++;
+  const posB = new Int32Array(size).fill(-1);
+  for (let j = 0; j < M; j++) {
+    const id = B[j] + 2;
+    if (cntB[id] === 1) posB[id] = j;
+  }
+  const seqB = [];
+  const seqA = [];
+  for (let i = 0; i < N; i++) {
+    const id = A[i] + 2;
+    if (cntA[id] === 1 && cntB[id] === 1) {
+      seqB.push(posB[id]);
+      seqA.push(i);
+    }
+  }
+  const tails = [];
+  const tailIdx = [];
+  const parent = new Int32Array(seqB.length).fill(-1);
+  for (let i = 0; i < seqB.length; i++) {
+    const x = seqB[i];
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tails[mid] < x) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo === tails.length) {
+      tails.push(x);
+      tailIdx.push(i);
+    } else {
+      tails[lo] = x;
+      tailIdx[lo] = i;
+    }
+    parent[i] = lo > 0 ? tailIdx[lo - 1] : -1;
+  }
+  let len = 0;
+  let pa = -1;
+  let pb = -1;
+  if (tailIdx.length > 0) {
+    const anchors = [];
+    for (let i = tailIdx[tailIdx.length - 1]; i !== -1; i = parent[i]) anchors.push(i);
+    for (let t = anchors.length - 1; t >= 0; t--) {
+      const ai = anchors[t];
+      len += gapSubseq(A, pa + 1, seqA[ai], B, pb + 1, seqB[ai]) + 1;
+      pa = seqA[ai];
+      pb = seqB[ai];
+    }
+  }
+  len += gapSubseq(A, pa + 1, N, B, pb + 1, M);
+  return N + M - 2 * len;
+}
+
+/**
+ * The edit script between A and B (whole arrays) as runs [{ kind, count }], by the reference's Myers
+ * search: depth d = number of edits, diagonal k = x - y (x old lines and y new lines consumed).
+ * Depth d's furthest points live in one growing history at offset d*(d+1)/2, indexed by j with
+ * k = -d + 2j; the deletion into (d, j) comes from depth d-1's j-1 and the insertion from its j, so
+ * the winning path can be retraced with the same choices. Only diagonals with
+ * d + |targetK - k| <= dUb are computed (in j terms: d + c1 <= j <= c2); the rest cannot lie on a
+ * shortest path. A diagonal no path reaches holds UNREACHED, a value so large that both move checks
+ * reject it without a separate test. Returns null when the corner is not reached within dUb.
+ */
+const UNREACHED = 0x3fffffff;
+
+function searchRuns(A, B, dUb) {
+  const N = A.length;
+  const M = B.length;
+  const targetK = N - M;
+  const c1 = Math.ceil((targetK - dUb) / 2);
+  const c2 = Math.floor((targetK + dUb) / 2);
+  const maxDepth = N + M;
+  // History of depth snapshots: depth d occupies d+1 slots starting at d*(d+1)/2. Sized for dUb
+  // when that is sane, else grown on demand.
+  const fullSize = ((dUb + 1) * (dUb + 2)) / 2;
+  let hist = new Int32Array(fullSize <= 1 << 26 ? fullSize : 1 << 16);
+
+  // Depth 0: the snake from the very first lines.
+  let x = 0;
+  while (x < N && x < M && A[x] === B[x]) x++;
+  hist[0] = x;
+  let depth = -1;
+  if (x === N && x === M) {
+    depth = 0;
+  } else {
+    outer: for (let d = 1; d <= maxDepth; d++) {
+      const prevOff = ((d - 1) * d) / 2;
+      const curOff = (d * (d + 1)) / 2;
+      const jLo = Math.max(0, d + c1);
+      const jHi = Math.min(d, c2);
+      if (jLo > jHi) break; // band exhausted: dUb was below the true edit count
+      if (curOff + jHi + 1 > hist.length) {
+        let cap = hist.length * 2;
+        while (cap < curOff + jHi + 1) cap *= 2;
+        const grown = new Int32Array(cap);
+        grown.set(hist);
+        hist = grown;
+      }
+      // pPrev carries the previous depth's j-1 point across iterations (the next deletion source).
+      let pPrev = jLo > 0 ? hist[prevOff + jLo - 1] : UNREACHED;
+      for (let j = jLo, k = -d + 2 * jLo; j <= jHi; j++, k += 2) {
+        const pCur = j < d ? hist[prevOff + j] : UNREACHED;
         // Deletion candidate: from prev[j-1] (diagonal k-1), landing one old line further.
-        const delX = pPrev >= 0 && pPrev < N ? pPrev + 1 : -1;
+        const delX = pPrev < N ? pPrev + 1 : -1;
         // Insertion candidate: from prev[j] (diagonal k+1), landing at the same old line.
-        const insX = pCur >= 0 && pCur - (k + 1) < M ? pCur : -1;
+        const insX = pCur - (k + 1) < M ? pCur : -1;
         pPrev = pCur;
         if (delX < 0 && insX < 0) {
-          cur[j] = -1; // no path reaches this diagonal
+          hist[curOff + j] = UNREACHED; // no path reaches this diagonal
           continue;
         }
         let cx = delX >= insX ? delX : insX;
@@ -138,16 +260,15 @@ function editRuns(aIds, a0, a1, bIds, b0, b1) {
           cx++;
           cy++;
         }
-        cur[j] = cx;
+        hist[curOff + j] = cx;
         if (k === targetK && cx === N) {
           depth = d;
-          snapshot(d, cur);
           break outer;
         }
       }
-      snapshot(d, cur);
     }
   }
+  if (depth < 0) return null;
 
   // Walk the winning path back from (depth, diagonal N-M, x = N), re-deriving each step's choice from
   // the snapshots with the same furthest-into-old, deletion-on-tie rule, and collecting ops in reverse.
@@ -198,6 +319,22 @@ function editRuns(aIds, a0, a1, bIds, b0, b1) {
   return runs;
 }
 
+/** The edit script between aIds[a0..a1) and bIds[b0..b1) as runs [{ kind, count }]. */
+function editRuns(aIds, a0, a1, bIds, b0, b1, distinct) {
+  const N = a1 - a0;
+  const M = b1 - b0;
+  if (N === 0) return M === 0 ? [] : [{ kind: INS, count: M }];
+  if (M === 0) return [{ kind: DEL, count: N }];
+  const A = aIds.subarray(a0, a1);
+  const B = bIds.subarray(b0, b1);
+  let dUb = N + M;
+  if (N + M > 256) dUb = Math.max(Math.abs(N - M), upperBound(A, B, distinct));
+  const runs = searchRuns(A, B, dUb);
+  // A genuine common subsequence makes dUb >= the true edit count, so this never triggers; it is
+  // the unbanded search as a safety net.
+  return runs !== null ? runs : searchRuns(A, B, N + M);
+}
+
 /** One line as the patch writes it: op, content, newline, plus a "%" line when the line was bare. */
 function patchLine(op, text, index, count, bare) {
   const content = text.parts[index];
@@ -214,7 +351,7 @@ export function run(input) {
   const b = splitText(input.new);
   const n = a.count;
   const m = b.count;
-  const { aIds, bIds } = internLines(a, b);
+  const { aIds, bIds, distinct } = internLines(a, b);
 
   // Keep the common prefix, then the common suffix of the lines left.
   let prefix = 0;
@@ -224,7 +361,7 @@ export function run(input) {
 
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  for (const r of editRuns(aIds, prefix, n - suffix, bIds, prefix, m - suffix)) runs.push(r);
+  for (const r of editRuns(aIds, prefix, n - suffix, bIds, prefix, m - suffix, distinct)) runs.push(r);
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   // Fold the runs into change records: each a stretch of deletions and insertions between kept lines,
